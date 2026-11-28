@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Компас — живая визуализация</title>
+<style>
+  :root{
+    --bg:#0f1419; --card:#171e26; --line:#243040; --fg:#e6eef7;
+    --dim:#7d8da1; --accent:#4fc3f7; --accent2:#ffb74d; --ok:#66bb6a; --bad:#ef5350;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+       font:14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  .wrap{max-width:1180px;margin:0 auto;padding:18px}
+  header{display:flex;align-items:baseline;justify-content:space-between;gap:16px;margin-bottom:14px}
+  h1{font-size:18px;font-weight:600;margin:0}
+  .status{font-size:13px;color:var(--dim);display:flex;align-items:center;gap:8px}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--bad);box-shadow:0 0 8px var(--bad)}
+  .dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+  main{display:grid;grid-template-columns:minmax(320px,1fr) minmax(360px,1.25fr);gap:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+  .card h2{margin:0 0 10px;font-size:13px;font-weight:600;color:var(--dim);
+           text-transform:uppercase;letter-spacing:.06em}
+  canvas{display:block;width:100%}
+  .readout{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+  .kv{background:#111821;border:1px solid var(--line);border-radius:9px;padding:9px 11px}
+  .kv span{display:block;font-size:11px;color:var(--dim);margin-bottom:3px}
+  .kv b{font-size:19px;font-weight:600;font-variant-numeric:tabular-nums}
+  .kv b i{font-size:12px;font-style:normal;color:var(--dim);margin-left:3px}
+  .wide{grid-column:1/-1}
+  .legend{display:flex;gap:16px;font-size:12px;color:var(--dim);margin-top:8px}
+  .legend i{display:inline-block;width:12px;height:3px;border-radius:2px;
+            vertical-align:middle;margin-right:5px}
+  footer{margin-top:14px;font-size:12px;color:var(--dim);line-height:1.6}
+  code{background:#111821;border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+  @media (max-width:820px){ main{grid-template-columns:1fr} }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Компас с компенсацией наклона</h1>
+    <div class="status"><span id="dot" class="dot"></span><span id="status">подключение…</span></div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Курс</h2>
+      <canvas id="dial" height="320"></canvas>
+      <div class="readout">
+        <div class="kv"><span>Курс истинный</span><b id="hdrt">—<i>°</i></b></div>
+        <div class="kv"><span>Курс магнитный</span><b id="hdrm">—<i>°</i></b></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Наклон и поле</h2>
+      <canvas id="chart" height="320"></canvas>
+      <div class="legend">
+        <span><i style="background:var(--accent)"></i>крен</span>
+        <span><i style="background:var(--accent2)"></i>тангаж</span>
+        <span>окно 120 с</span>
+      </div>
+      <div class="readout">
+        <div class="kv"><span>Крен</span><b id="roll">—<i>°</i></b></div>
+        <div class="kv"><span>Тангаж</span><b id="pitch">—<i>°</i></b></div>
+        <div class="kv wide"><span>Модуль поля |M|</span><b id="mod">—</b></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    Данные идут с платы 5 раз в секунду. Запуск: <code>python3 serve.py</code>,
+    затем откройте <code>http://127.0.0.1:8000</code>.
+    Запись в файл: <code>python3 serve.py --log compass_log.csv</code>.
+  </footer>
+</div>
+
+<script>
+"use strict";
+
+const state = { sample: null, history: [], ok: false, age: null, error: "" };
+const COL = { grid: "#243040", dim: "#7d8da1", fg: "#e6eef7",
+              a: "#4fc3f7", b: "#ffb74d" };
+
+function fit(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.getAttribute("height") | 0;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w, h };
+}
+
+function drawDial() {
+  const { ctx, w, h } = fit(document.getElementById("dial"));
+  ctx.clearRect(0, 0, w, h);
+  const cx = w / 2, cy = h / 2 + 6, R = Math.min(w, h) / 2 - 34;
+
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.strokeStyle = COL.grid; ctx.lineWidth = 2; ctx.stroke();
+
+  for (let a = 0; a < 360; a += 10) {
+    const major = a % 30 === 0;
+    const rad = (a - 90) * Math.PI / 180;
+    const r1 = R - (major ? 14 : 7), r2 = R - 2;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(rad) * r1, cy + Math.sin(rad) * r1);
+    ctx.lineTo(cx + Math.cos(rad) * r2, cy + Math.sin(rad) * r2);
+    ctx.strokeStyle = major ? COL.dim : COL.grid;
+    ctx.lineWidth = major ? 2 : 1;
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = COL.dim;
+  ctx.font = "600 14px system-ui, sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  [["С", 0], ["В", 90], ["Ю", 180], ["З", 270]].forEach(([t, a]) => {
+    const rad = (a - 90) * Math.PI / 180, rr = R - 30;
+    ctx.fillStyle = a === 0 ? COL.fg : COL.dim;
+    ctx.fillText(t, cx + Math.cos(rad) * rr, cy + Math.sin(rad) * rr);
+  });
+
+  const s = state.sample;
+  if (s && state.ok) {
+    const rad = (s.hdrt - 90) * Math.PI / 180;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(rad) * (R - 16), cy + Math.sin(rad) * (R - 16));
+    ctx.lineTo(cx + Math.cos(rad + 2.6) * 14, cy + Math.sin(rad + 2.6) * 14);
+    ctx.lineTo(cx + Math.cos(rad - 2.6) * 14, cy + Math.sin(rad - 2.6) * 14);
+    ctx.closePath();
+    ctx.fillStyle = COL.a; ctx.fill();
+
+    ctx.beginPath(); ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+    ctx.fillStyle = COL.fg; ctx.fill();
+
+    ctx.fillStyle = COL.fg;
+    ctx.font = "600 26px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(s.hdrt.toFixed(1) + "°", cx, cy + R * 0.58);
+  }
+}
+
+function drawChart() {
+  const { ctx, w, h } = fit(document.getElementById("chart"));
+  ctx.clearRect(0, 0, w, h);
+  const padL = 34, padR = 8, padT = 10, padB = 22;
+  const gw = w - padL - padR, gh = h - padT - padB;
+
+  const toY = v => padT + gh * (1 - (Math.max(-90, Math.min(90, v)) + 90) / 180);
+
+  for (let v = -90; v <= 90; v += 30) {
+    const y = toY(v);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y);
+    ctx.strokeStyle = v === 0 ? COL.dim : COL.grid; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = COL.dim; ctx.font = "11px system-ui, sans-serif";
+    ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    ctx.fillText(v + "°", padL - 6, y);
+  }
+
+  const hist = state.history;
+  if (!hist.length) return;
+  const tEnd = hist[hist.length - 1][0];
+  const tStart = tEnd - 120000;
+  const toX = t => padL + gw * Math.max(0, Math.min(1, (t - tStart) / 120000));
+
+  const series = [
+    { idx: 1, color: COL.a },   // крен
+    { idx: 2, color: COL.b }    // тангаж
+  ];
+  series.forEach(s => {
+    ctx.beginPath();
+    let started = false;
+    hist.forEach(p => {
+      if (p[0] < tStart) return;
+      const x = toX(p[0]), y = toY(p[s.idx]);
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = s.color; ctx.lineWidth = 1.6; ctx.stroke();
+  });
+
+  ctx.fillStyle = COL.dim; ctx.font = "11px system-ui, sans-serif";
+  ctx.textAlign = "left"; ctx.textBaseline = "top";
+  ctx.fillText("−120 с", padL, h - padB + 5);
+  ctx.textAlign = "right";
+  ctx.fillText("сейчас", w - padR, h - padB + 5);
+}
+
+function updateText() {
+  const s = state.sample, ok = state.ok && s;
+  const set = (id, v) => { document.getElementById(id).innerHTML = v; };
+  set("hdrt", ok ? s.hdrt.toFixed(1) + '<i>°</i>' : "—");
+  set("hdrm", ok ? s.hdr.toFixed(1) + '<i>°</i>' : "—");
+  set("roll", ok ? s.roll.toFixed(1) + '<i>°</i>' : "—");
+  set("pitch", ok ? s.pitch.toFixed(1) + '<i>°</i>' : "—");
+  set("mod", ok ? s.mod.toFixed(1) : "—");
+}
+
+function updateStatus() {
+  const dot = document.getElementById("dot");
+  const txt = document.getElementById("status");
+  if (state.ok && state.age !== null) {
+    dot.classList.add("on");
+    txt.textContent = "данные идут, " + state.age.toFixed(1) + " с назад";
+  } else {
+    dot.classList.remove("on");
+    txt.textContent = state.error ? state.error : "нет данных с платы";
+  }
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/data", { cache: "no-store" });
+    const d = await r.json();
+    state.sample = d.sample;
+    state.history = d.history || [];
+    state.ok = d.ok;
+    state.age = d.age;
+    state.error = d.error || "";
+  } catch (e) {
+    state.ok = false;
+    state.error = "сервер не отвечает";
+  }
+  updateStatus();
+  updateText();
+}
+
+function frame() {
+  drawDial();
+  drawChart();
+  requestAnimationFrame(frame);
+}
+
+poll();
+setInterval(poll, 200);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
